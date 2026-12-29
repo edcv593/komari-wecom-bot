@@ -1,0 +1,16 @@
+services:
+  komari-wecom-bot:
+    # 推荐直接使用 GitHub Actions 自动构建的多架构镜像；本地源码构建可改为 build: .
+    image: ghcr.io/edcv593/komari-wecom-bot:latest
+    build: .
+    container_name: komari-wecom-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:8092:8092"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8092/healthz', timeout=5)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
