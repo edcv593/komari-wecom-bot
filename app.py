@@ -271,10 +271,11 @@ def build_menu_payload() -> Dict[str, Any]:
             {
                 "name": "监控工具",
                 "sub_button": [
-                    {"type": "click", "name": "离线节点", "key": "离线"},
+                    {"type": "click", "name": "服务监控", "key": "服务"},
+                    {"type": "click", "name": "代理节点", "key": "代理"},
+                    {"type": "click", "name": "离线与异常", "key": "离线"},
                     {"type": "click", "name": "高负载排行", "key": "排行"},
                     {"type": "click", "name": "延迟监测", "key": "延迟"},
-                    {"type": "click", "name": "告警日志", "key": "日志"},
                 ],
             },
             {"type": "click", "name": "快捷帮助", "key": "帮助"},
@@ -360,16 +361,193 @@ def _cmd_help() -> CardReply:
         title="🖥️ Komari 监控交互助手",
         gray="点击底部快捷菜单，或直接发中文指令",
         lines=(
-            "总览 · 查看全部服务器在线状态与编号",
-            "1 / 节点名 · 查看指定服务器实时详情",
-            "离线 · 筛选当前离线/失联服务器",
-            "排行 · 按 CPU / 内存占用从高到低排行",
-            "延迟 [编号] · 查看 Ping 延迟与丢包率",
-            "流量 [编号] · 查看流量统计与配额",
-            "静音 1 / 恢复 1 · 开关该节点离线告警",
+            "总览 / 1 · 服务器在线状态与实时详情",
+            "服务 [分组/关键词] · 服务监控插件总览与筛选",
+            "代理 / 巡检 · 查看代理节点 / 立即触发巡检",
+            "离线 / 排行 · 故障异常筛选与高负载排行",
+            "延迟 [编号] / 流量 [编号] · Ping 与流量统计",
+            "静音 1 / 恢复 1 · 开关节点离线告警",
             "日志 / 菜单 · 查看告警日志 / 同步底栏",
         ),
-        highlight="示例：回复 1 查看第 1 台服务器实时指标",
+        highlight="示例：发「服务」查服务监控 · 发「代理」查代理节点 · 发「1」查节点详情",
+    )
+
+
+_SW_KIND_TAG = {
+    "http": "HTTP",
+    "https": "HTTPS",
+    "tcp": "TCP",
+    "hysteria2": "HY2",
+    "docker": "DOCKER",
+    "systemd": "SYSD",
+    "tls": "TLS",
+    "subscription": "SUB",
+}
+
+
+def _sw_state_icon(state: str) -> str:
+    return {
+        "up": "🟢",
+        "down": "🔴",
+        "warn": "🟡",
+        "recovering": "🟠",
+        "paused": "⏸️",
+    }.get(str(state or "").lower(), "⚪")
+
+
+def _sw_fmt_item(x: Dict[str, Any]) -> str:
+    icon = _sw_state_icon(str(x.get("state") or ""))
+    kind = _SW_KIND_TAG.get(str(x.get("kind") or "").lower(), str(x.get("kind") or "SVC").upper())
+    name = str(x.get("name") or "未命名")[:18]
+    ms = x.get("ms")
+    rate = x.get("rate")
+    parts = [f"{icon} [{kind}] {name}"]
+    if ms is not None:
+        parts.append(f"{int(round(float(ms)))}ms")
+    if rate is not None:
+        r = float(rate)
+        parts.append(f"{r:.1f}%" if r >= 99.95 else f"{r:.2f}%")
+    if x.get("badge"):
+        parts.append(str(x["badge"])[:10])
+    return " · ".join(parts)
+
+
+def _cmd_services(filter_mode: str = "all", query: str = "") -> CardReply:
+    ok, data, err = komari.get_service_watch_home()
+    if not ok:
+        return CardReply(
+            title="🔌 无法读取服务监控插件",
+            gray="插件：service-watch",
+            lines=(err,),
+            highlight="请确认 Komari 已启用 service-watch 且 bot 已配置管理员凭证",
+        )
+    all_items = [x for x in (data.get("items") or []) if isinstance(x, dict)]
+    if not all_items:
+        return CardReply(
+            title="🩺 服务监控（0 项）",
+            gray="service-watch 暂无已配置监控项",
+            highlight="请在 Komari 后台「服务监控」插件中添加监控项",
+        )
+
+    q = str(query or "").strip()
+    ql = q.lower()
+    mode = filter_mode
+    if ql in {"异常", "故障", "关注", "需关注", "down", "issue", "warn"}:
+        mode = "issue"
+        q = ""
+        ql = ""
+    elif ql in {"代理", "代理节点", "proxy"}:
+        mode = "proxy"
+        q = ""
+        ql = ""
+    elif ql in {"普通", "普通服务", "svc"}:
+        mode = "svc"
+        q = ""
+        ql = ""
+
+    ok_cnt = sum(1 for x in all_items if x.get("state") == "up")
+    down_cnt = sum(1 for x in all_items if x.get("state") == "down")
+    warn_cnt = sum(1 for x in all_items if x.get("state") in ("warn", "recovering"))
+    rate = data.get("rate")
+    avg_ms = data.get("avgMs")
+    meta_parts = [f"正常 {ok_cnt}/{len(all_items)}"]
+    if down_cnt:
+        meta_parts.append(f"异常 {down_cnt}")
+    if warn_cnt:
+        meta_parts.append(f"预警 {warn_cnt}")
+    if rate is not None:
+        meta_parts.append(f"24h {float(rate):.2f}%")
+    if avg_ms is not None:
+        meta_parts.append(f"均耗 {int(round(float(avg_ms)))}ms")
+
+    if mode == "proxy":
+        items = [x for x in all_items if x.get("proxy")]
+        title_prefix = "🌐 代理节点监控"
+    elif mode == "svc":
+        items = [x for x in all_items if not x.get("proxy")]
+        title_prefix = "🩺 普通服务监控"
+    elif mode == "issue":
+        items = [x for x in all_items if x.get("state") not in ("up", "paused")]
+        title_prefix = "🚨 服务监控异常项"
+    else:
+        items = list(all_items)
+        title_prefix = "🩺 服务监控总览"
+
+    if ql:
+        items = [
+            x for x in items
+            if ql in f"{x.get('name', '')} {x.get('group', '')} {x.get('kind', '')}".lower()
+        ]
+        title_prefix = f"🔍 服务筛选：{q[:16]}"
+
+    if not items:
+        if mode == "issue":
+            return CardReply(
+                title="✅ 服务监控全部正常",
+                gray=" · ".join(meta_parts),
+                lines=(f"共 {len(all_items)} 项服务与代理节点均运行正常。",),
+                highlight="回复「服务」看分组汇总 · 「代理」看代理节点 · 「巡检」立即刷新",
+            )
+        return CardReply(
+            title=f"{title_prefix}（0 项）",
+            gray=" · ".join(meta_parts),
+            lines=("未匹配到对应服务监控项，请更换分组名或关键词。",),
+            highlight="回复「服务」查看全部分组名称",
+        )
+
+    # For unfiltered overview with many items, show issues first + compact per-group summary so it fits neatly in a card
+    if mode == "all" and not ql and len(items) > 8:
+        lines: List[str] = []
+        bad_items = [x for x in items if x.get("state") in ("down", "warn", "recovering")]
+        for x in bad_items[:4]:
+            lines.append(_sw_fmt_item(x))
+        groups: Dict[str, List[Dict[str, Any]]] = {}
+        group_order: List[str] = []
+        for x in items:
+            gname = str(x.get("group") or ("代理节点" if x.get("proxy") else "未分组"))
+            gkey = f"{'P:' if x.get('proxy') else 'S:'}{gname}"
+            if gkey not in groups:
+                groups[gkey] = []
+                group_order.append(gkey)
+            groups[gkey].append(x)
+        for gkey in group_order[:8]:
+            glist = groups[gkey]
+            is_p = gkey.startswith("P:")
+            gname = gkey[2:]
+            g_up = sum(1 for x in glist if x.get("state") == "up")
+            g_down = sum(1 for x in glist if x.get("state") == "down")
+            g_ms = [float(x["ms"]) for x in glist if x.get("ms") is not None]
+            avg_txt = f" · {int(round(sum(g_ms) / len(g_ms)))}ms" if g_ms else ""
+            dot = "🔴" if g_down else ("🟢" if g_up == len(glist) else "🟡")
+            tag = "代理" if is_p else "服务"
+            lines.append(f"{dot} {gname}（{tag}）：{g_up}/{len(glist)} 正常{avg_txt}")
+        return CardReply(
+            title=f"{title_prefix}（{ok_cnt}/{len(all_items)} 正常）",
+            gray=" · ".join(meta_parts),
+            lines=tuple(lines),
+            highlight="回复「服务 分组名/关键词」看明细 · 「代理」 · 「服务 异常」 · 「巡检」",
+        )
+
+    lines = [_sw_fmt_item(x) for x in items[:10]]
+    if len(items) > 10:
+        lines.append(f"… 共 {len(items)} 项，发「服务 关键词」可精准筛选")
+    return CardReply(
+        title=f"{title_prefix}（{len(items)} 项）",
+        gray=" · ".join(meta_parts),
+        lines=tuple(lines),
+        highlight="回复「服务」看分组总览 · 「巡检」立即刷新 · 「总览」看服务器",
+    )
+
+
+def _cmd_service_check() -> CardReply:
+    ok, msg = komari.trigger_service_watch_check()
+    if not ok:
+        return CardReply(title="❌ 触发巡检失败", gray="service-watch", lines=(msg,))
+    return CardReply(
+        title="✅ 已触发服务监控巡检",
+        gray="service-watch 正在执行全量探测",
+        lines=(msg, "稍等几秒回复「服务」查看最新状态与耗时。"),
+        highlight="回复「服务」查看结果 · 「服务 异常」仅看故障项",
     )
 
 
@@ -383,21 +561,31 @@ def _cmd_overview() -> CardReply:
     online_cnt = sum(1 for e in entries if e["online"])
     offline_cnt = len(entries) - online_cnt
     lines: List[str] = []
-    for e in entries[:10]:
+    for e in entries[:8]:
         dot = "🟢" if e["online"] else "🔴"
         label = _node_display_name(e)[:20]
         if e["online"]:
             lines.append(f"[{e['seq']}] {dot} {label} · CPU {e['cpu_pct']:.0f}% 内存 {e['ram_pct']:.0f}%")
         else:
             lines.append(f"[{e['seq']}] {dot} {label} · 已离线")
-    if len(entries) > 10:
+    if len(entries) > 8:
         lines.append(f"… 共 {len(entries)} 台，直接发节点名可查更多")
+
+    # Best-effort append service-watch plugin summary line
+    sw_ok, sw_data, _ = komari.get_service_watch_home()
+    if sw_ok and isinstance(sw_data.get("items"), list) and sw_data["items"]:
+        sw_items = sw_data["items"]
+        sw_up = sum(1 for x in sw_items if x.get("state") == "up")
+        sw_down = sum(1 for x in sw_items if x.get("state") == "down")
+        sw_icon = "🔴" if sw_down else "🩺"
+        rate_txt = f" · 24h {float(sw_data['rate']):.1f}%" if sw_data.get("rate") is not None else ""
+        lines.append(f"{sw_icon} 服务监控：{sw_up}/{len(sw_items)} 正常{rate_txt}")
 
     return CardReply(
         title=f"🖥️ 节点总览（在线 {online_cnt} / 共 {len(entries)}）",
         gray=f"在线 {online_cnt} 台 · 离线 {offline_cnt} 台",
         lines=tuple(lines),
-        highlight="回复编号（如 1）查详情 · 离线 · 排行 · 延迟 1",
+        highlight="回复编号查节点 · 「服务」看服务监控 · 「代理」 · 「离线」",
     )
 
 
@@ -406,18 +594,26 @@ def _cmd_offline() -> CardReply:
     if not ok:
         return CardReply(title="❌ 获取节点失败", lines=(err,))
     off = [e for e in entries if not e["online"]]
-    if not off:
+    sw_bad: List[Dict[str, Any]] = []
+    sw_ok, sw_data, _ = komari.get_service_watch_home()
+    if sw_ok and isinstance(sw_data.get("items"), list):
+        sw_bad = [x for x in sw_data["items"] if x.get("state") in ("down", "warn", "recovering")]
+
+    if not off and not sw_bad:
+        sw_note = f" · 服务监控 {len(sw_data.get('items') or [])} 项正常" if sw_ok else ""
         return CardReply(
-            title="✅ 全部节点在线",
-            gray=f"共监测 {len(entries)} 台服务器，运行平稳",
-            highlight="回复「总览」或「排行」查看资源占用",
+            title="✅ 全部节点与服务正常",
+            gray=f"共监测 {len(entries)} 台服务器{sw_note}",
+            highlight="回复「总览」或「服务」查看详细指标",
         )
-    lines = [f"[{e['seq']}] 🔴 {_node_display_name(e)[:28]}" for e in off[:10]]
+    lines = [f"[{e['seq']}] 🔴 节点离线 · {_node_display_name(e)[:22]}" for e in off[:6]]
+    for x in sw_bad[:6]:
+        lines.append(_sw_fmt_item(x))
     return CardReply(
-        title=f"⚠️ 离线节点（{len(off)} 台）",
-        gray=f"共 {len(entries)} 台节点，以下当前未上报心跳",
-        lines=tuple(lines),
-        highlight="回复「静音 编号」可临时关闭该节点离线告警",
+        title=f"⚠️ 异常汇总（节点 {len(off)} · 服务 {len(sw_bad)}）",
+        gray="离线服务器与服务监控异常项",
+        lines=tuple(lines[:10]),
+        highlight="回复「静音 编号」关节点告警 · 「服务 异常」看服务明细",
     )
 
 
@@ -679,6 +875,17 @@ def handle_text_command(raw_text: str) -> ReplyPayload:
     if low in {"测试", "test"}:
         ok, msg = komari.trigger_test_notification()
         return CardReply(title="✅ 测试通知已触发" if ok else "❌ 触发失败", lines=(msg,))
+    if low in {"巡检", "服务巡检", "刷新服务", "check"}:
+        return _cmd_service_check()
+    if low in {"代理", "代理节点", "proxy", "hy2"}:
+        return _cmd_services(filter_mode="proxy")
+
+    m_svc = re.match(r"^(?:服务监控|服务|插件|监控|svc|services)\s*(.*)$", text, re.IGNORECASE)
+    if m_svc:
+        q = m_svc.group(1).strip()
+        if q.lower() in {"巡检", "刷新", "check", "refresh"}:
+            return _cmd_service_check()
+        return _cmd_services(filter_mode="all", query=q)
 
     m_ping = re.match(r"^(?:延迟|ping)\s*(.*)$", text, re.IGNORECASE)
     if m_ping:

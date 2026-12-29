@@ -256,3 +256,60 @@ class KomariClient:
         if not ok:
             return False, err or "测试通知发送失败"
         return True, "已触发 Komari 测试通知"
+
+    def rpc_call(
+        self,
+        method: str,
+        params: Optional[Dict[str, Any]] = None,
+        *,
+        require_auth: bool = True,
+    ) -> Tuple[bool, Any, str]:
+        """Call Komari JSON-RPC 2.0 endpoint (`/api/rpc2`), including installed plugins."""
+        if require_auth and self._has_admin_creds():
+            self._ensure_login()
+        url = f"{self.base_url}/api/rpc2"
+        body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}
+        for attempt in range(2):
+            try:
+                r = self._session.post(url, json=body, timeout=self.timeout)
+                if r.status_code in (401, 403) and attempt == 0 and self.username and self.password and not self.api_key:
+                    if self._ensure_login(force=True):
+                        continue
+                if r.status_code >= 400:
+                    return False, None, f"HTTP {r.status_code}"
+                payload = r.json() if r.content else {}
+                if isinstance(payload, dict) and payload.get("error"):
+                    err_obj = payload["error"]
+                    code = err_obj.get("code") if isinstance(err_obj, dict) else None
+                    msg = str(err_obj.get("message") or err_obj) if isinstance(err_obj, dict) else str(err_obj)
+                    if code == -32041:
+                        if attempt == 0 and self.username and self.password and not self.api_key and self._ensure_login(force=True):
+                            continue
+                        if not self._has_admin_creds():
+                            return False, None, "插件接口需要管理员权限，请在 bot 环境变量配置 KOMARI_USERNAME / KOMARI_PASSWORD（或具备插件权限的 KOMARI_API_KEY）"
+                        return False, None, "权限不足（Permission denied），请改用管理员账号密码（KOMARI_USERNAME / KOMARI_PASSWORD）或检查 API Key 权限"
+                    if code == -32601:
+                        return False, None, f"Komari 未安装或未启用对应插件方法（{method}）"
+                    return False, None, msg
+                return True, payload.get("result") if isinstance(payload, dict) else payload, ""
+            except Exception as exc:
+                if attempt == 0:
+                    continue
+                return False, None, str(exc)
+        return False, None, "RPC 请求失败"
+
+    def get_service_watch_home(self) -> Tuple[bool, Dict[str, Any], str]:
+        """Fetch live summary & items from the Komari `service-watch` plugin."""
+        ok, data, err = self.rpc_call("plugin:service-watch:home", {}, require_auth=True)
+        if not ok:
+            return False, {}, err
+        if not isinstance(data, dict):
+            return False, {}, "service-watch 返回格式异常"
+        return True, data, ""
+
+    def trigger_service_watch_check(self) -> Tuple[bool, str]:
+        """Trigger an immediate check cycle in the `service-watch` plugin."""
+        ok, _, err = self.rpc_call("plugin:service-watch:check", {"force": True}, require_auth=True)
+        if not ok:
+            return False, err or "触发巡检失败"
+        return True, "已触发服务监控立即巡检"
